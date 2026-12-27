@@ -24,6 +24,7 @@ float16 activations the NVFP4 tensor scale is applied in the epilogue, as
 
 from __future__ import annotations
 
+import os
 from functools import cache
 
 import mlx.core as mx
@@ -172,11 +173,17 @@ _SOURCE = r"""
       sc += BLOCK_SIZE / GS;
       xp += BLOCK_SIZE;
     }
+#if __FIXED_W2__
+    // 1152 = 4 * 256 + 16 * 8. Every participating lane has a whole vector.
+    constexpr int remaining = VALUES_PER_THREAD;
+    if (k + int(simd_lid) * VALUES_PER_THREAD < K_SIZE) {
+#else
     const int remaining = FAST ? 0 : clamp(
         int(K_SIZE - k - int(simd_lid) * VALUES_PER_THREAD),
         0,
         VALUES_PER_THREAD);
     if (remaining > 0) {
+#endif
       for (int i = 0; i < remaining; i++) {
         x_thread[i] = xp[i];
       }
@@ -208,7 +215,16 @@ def _threadgroup_table() -> bool:
 
 
 @cache
-def _kernel(bits: int, fast: bool, global_scale: bool, direct: bool):
+def _m2_w2_enabled() -> bool:
+    return (
+        os.environ.get("OMLX_INKLING2_M2_W2") == "1"
+        and mx.__version__ == "0.32.5"
+        and mx.device_info().get("device_name") == "Apple M2 Max"
+    )
+
+
+@cache
+def _kernel(bits: int, fast: bool, global_scale: bool, direct: bool, fixed_w2: bool = False):
     tg = _threadgroup_table()
     header = (
         _HEADER.replace("__BITS__", str(bits))
@@ -218,12 +234,14 @@ def _kernel(bits: int, fast: bool, global_scale: bool, direct: bool):
         .replace("__TG_TABLE__", str(int(tg)))
     )
     flags = f"{int(fast)}{int(global_scale)}{int(direct)}{int(tg)}"
+    if fixed_w2:
+        flags += "_m2w2"
     return mx.fast.metal_kernel(
         name=f"omlx_inkling2_verify_experts_b{bits}_{flags}",
         input_names=["x", "w", "scales", "gscale", "rhs", "order"],
         output_names=["y"],
         header=header,
-        source=_SOURCE,
+        source=_SOURCE.replace("__FIXED_W2__", str(int(fixed_w2))),
     )
 
 
@@ -255,7 +273,20 @@ def gather(
     # Unused without the in-kernel tensor scale.
     gscale = proj.global_scale if in_kernel else proj.scales
     fast = qmv_fast_layout(k, n, proj.bits, gathered=True)
-    return _kernel(proj.bits, fast, in_kernel, order is None)(
+    fixed_w2 = (
+        _m2_w2_enabled()
+        and proj.mode == "nvfp4"
+        and proj.bits == 4
+        and proj.group_size == 16
+        and x.dtype == mx.bfloat16
+        and k == 1152
+        and proj.weight.shape == (128, 2304, 144)
+        and pairs_per_row == 1
+        and 0 < pairs <= 128
+        and pairs % 8 == 0
+        and not fast
+    )
+    return _kernel(proj.bits, fast, in_kernel, order is None, fixed_w2)(
         inputs=[
             x,
             proj.weight,
