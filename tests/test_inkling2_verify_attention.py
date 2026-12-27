@@ -97,9 +97,35 @@ def test_banded_sink_attention_takes_the_fused_rows(monkeypatch):
     assert mx.array_equal(out, _per_row(q, k, v, rel, sink, 0))
 
 
+@pytest.mark.parametrize("keys,rows,window", [(2, 2, 0), (99, 8, 1024), (1023, 15, 0)])
+def test_short_rows_match_decode_steps_bit_for_bit(keys, rows, window):
+    q, k, v, rel, sink = _inputs(mx.bfloat16, keys, rows, seed=keys)
+    out = verify_attention.rows_attention(
+        q, k, v, rel, sink, scale=_D**-0.5, window=window
+    )
+    if not verify_attention._short_supported():
+        assert out is None
+        return
+    assert out is not None
+    ref = _per_row(q, k, v, rel, sink, window)
+    assert mx.array_equal(out.view(mx.uint16), ref.view(mx.uint16))
+
+
+def test_mixed_one_and_two_pass_block_keeps_serial_arithmetic():
+    args = _inputs(mx.bfloat16, 1024, 8, seed=17)
+    assert verify_attention.rows_attention(
+        *args, scale=_D**-0.5, window=1024
+    ) is None
+    set_verify_qmm_armed(True, row_exact=True)
+    try:
+        actual = kernels.banded_sink_attention(*args, scale=_D**-0.5, window=1024)
+    finally:
+        set_verify_qmm_armed(False)
+    expected = _per_row(*args, 1024)
+    assert mx.array_equal(actual.view(mx.uint16), expected.view(mx.uint16))
+
+
 def test_short_caches_keep_the_per_row_loop():
-    # Below MLX's two-pass threshold a decode row runs its one-pass kernel,
-    # whose arithmetic this module does not reproduce.
     q, k, v, rel, sink = _inputs(mx.float16, 300, 4, seed=5)
     assert (
         verify_attention.rows_attention(q, k, v, rel, sink, scale=_D**-0.5, window=0)

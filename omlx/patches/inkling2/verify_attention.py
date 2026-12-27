@@ -1,11 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Row-exact verify attention for Inkling 2 in one launch per visit.
-
-Each row must keep the bits of its token's one-row decode step, which MLX
-0.32.4 runs through ``sdpa_vector_2pass``. Pass 1 and pass 2 below repeat that
-kernel's arithmetic for all rows at once, so rerun
-tests/test_inkling2_verify_attention.py after an MLX pin change.
-"""
+"""Row-exact Inkling 2 verification matching MLX's one- and two-pass SDPA."""
 
 from __future__ import annotations
 
@@ -19,6 +13,108 @@ MAX_ROWS = 16
 # Rows one simdgroup carries; more cost occupancy on M1-class GPUs.
 SHARED_MAX_ROWS = 4
 _TK = 4
+
+# MLX 0.32.5 sdpa_vector reduces 32 interleaved key stripes in lane order.
+# Two stripes per SIMD group keep the launch below the M2 thread limit.
+_SHORT = r"""
+    const int head = threadgroup_position_in_grid.x;
+    const int first = 2 * threadgroup_position_in_grid.y;
+    const int lane = thread_index_in_simdgroup;
+    const int group = simdgroup_index_in_threadgroup;
+    const int rows = q_shape[2];
+    const int count = min(2, rows - first);
+    const int n = k_shape[2] - rows + first + 1;
+    const int kv = head / 3;
+    float4 query[2];
+    float4 acc[2][2] = {};
+    float sums[2][2] = {};
+    float peaks[2][2];
+    const device T* bias[2];
+    for (int r = 0; r < 2; ++r) {
+        const int row = min(first + r, rows - 1);
+        const int qi = head * q_strides[1] + row * q_strides[2];
+        for (int j = 0; j < 4; ++j) {
+            query[r][j] = scale[0] * float(q[qi + (lane * 4 + j) * q_strides[3]]);
+        }
+        bias[r] = rel + row * rel_strides[1] + head * rel_strides[2];
+        peaks[r][0] = group == 0
+            ? float(sink[row * sink_strides[1] + head * sink_strides[2]])
+            : Limits<float>::finite_min;
+        sums[r][0] = group == 0 ? 1.0f : 0.0f;
+        peaks[r][1] = Limits<float>::finite_min;
+    }
+    for (int p = 0; p < 2; ++p) {
+        for (int i = group + 16 * p; i < n + count - 1; i += 32) {
+            const int ki = kv * k_strides[1] + i * k_strides[2];
+            const int vi = kv * v_strides[1] + i * v_strides[2];
+            float4 key, value;
+            for (int j = 0; j < 4; ++j) {
+                key[j] = float(k[ki + (lane * 4 + j) * k_strides[3]]);
+                value[j] = float(v[vi + (lane * 4 + j) * v_strides[3]]);
+            }
+            for (int r = 0; r < 2; ++r) {
+                const int dist = n + r - 1 - i;
+                if (r >= count || dist < 0) continue;
+                const T m = bias[r][dist * rel_strides[3]];
+                if (!(m >= Limits<T>::finite_min)) continue;
+                float score = 0;
+                for (int j = 0; j < 4; ++j) {
+                    score += query[r][j] * key[j];
+                }
+                score = simd_sum(score) + float(m);
+                const float peak = max(peaks[r][p], score);
+                const float keep = fast::exp(peaks[r][p] - peak);
+                const float add = fast::exp(score - peak);
+                sums[r][p] = sums[r][p] * keep + add;
+                acc[r][p] = acc[r][p] * keep + add * value;
+                peaks[r][p] = peak;
+            }
+        }
+    }
+    threadgroup float4 partial[32 * 33];
+    threadgroup float2 stats[32];
+    for (int r = 0; r < count; ++r) {
+        for (int p = 0; p < 2; ++p) {
+            const int stripe = group + 16 * p;
+            partial[lane * 33 + stripe] = acc[r][p];
+            if (lane == 0) stats[stripe] = float2(peaks[r][p], sums[r][p]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float2 stat = stats[lane];
+        const float factor = fast::exp(stat.x - simd_max(stat.x));
+        const float denom = simd_sum(stat.y * factor);
+        for (int p = 0; p < 2; ++p) {
+            const int col = group + 16 * p;
+            const float4 weighted = partial[col * 33 + lane] * factor;
+            const int offset = ((first + r) * 24 + head) * 128 + col * 4;
+            for (int j = 0; j < 4; ++j) {
+                const float sum = simd_sum(weighted[j]);
+                if (lane == 0) out[offset + j] = T(denom == 0 ? sum : sum / denom);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+"""
+
+
+@cache
+def _short_kernel():
+    return mx.fast.metal_kernel(
+        name="omlx_inkling2_verify_sdpa_short",
+        input_names=["q", "k", "v", "rel", "sink", "scale"],
+        output_names=["out"],
+        source=_SHORT,
+        ensure_row_contiguous=False,
+    )
+
+
+@cache
+def _short_supported() -> bool:
+    return (
+        mx.__version__ == "0.32.5"
+        and mx.device_info()["device_name"] == "Apple M2 Max"
+    )
+
 
 _PASS1 = r"""
     constexpr int BD = 32;
@@ -375,11 +471,7 @@ def _blocks(n_keys: int, gqa: int) -> int:
 
 
 def rows_attention(q, k, v, rel, sink, *, scale: float, window: int):
-    """The row-exact verify rows of ``banded_sink_attention`` in one launch.
-
-    Returns ``[1, Hq, L, D]``, or None when some row would not take MLX's
-    two-pass kernel, so the caller keeps its per-row loop.
-    """
+    """Return [1, Hq, L, D] or None for blocks needing the serial path."""
     b, hq, length, d = q.shape
     hkv, s = k.shape[1], k.shape[2]
     if (
@@ -396,6 +488,23 @@ def rows_attention(q, k, v, rel, sink, *, scale: float, window: int):
     ):
         return None
     gqa = hq // hkv
+    if (
+        not _two_pass(s, gqa)
+        and (hq, hkv, d) == (24, 8, 128)
+        and q.dtype == mx.bfloat16
+        and length <= s <= rel.shape[-1]
+        and (not window or s <= window)
+        and _short_supported()
+    ):
+        out = _short_kernel()(
+            inputs=[q, k, v, rel, sink.astype(q.dtype), mx.array([scale], mx.float32)],
+            template=[("T", q.dtype)],
+            grid=(512 * hq, (length + 1) // 2, 1),
+            threadgroup=(512, 1, 1),
+            output_shapes=[(b, length, hq, d)],
+            output_dtypes=[q.dtype],
+        )[0]
+        return out.transpose(0, 2, 1, 3)
     n_rows, lo_rows = [], []
     for r in range(length):
         sr = s - length + 1 + r
